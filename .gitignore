@@ -12,6 +12,7 @@ __pycache__/
 .pytest_cache/
 .coverage
 htmlcov/
+backend/eval/report.json
 .venv/
 venv/
 
@@ -20,6 +21,8 @@ node_modules/
 frontend/dist/
 frontend/playwright-report/
 frontend/test-results/
+docker-compose.local.yml
+docs/operations/reports/
 
 # IDE / OS
 .idea/

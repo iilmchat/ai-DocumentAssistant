@@ -12,6 +12,14 @@
 - **Асинхронная индексация:** две очереди Celery (быстрая и OCR) + Redis, живой прогресс через SSE/поллинг.
 - **Многопользовательскость (Этап 4):** JWT-регистрация/логин, документы изолированы по владельцу.
 - **Безопасность (S1):** refresh-токены с ротацией и чёрным списком, rate limiting, защита от decompression bomb, квоты и audit log. Threat model — в [`docs/security/threat-model.md`](./docs/security/threat-model.md).
+- **Наблюдаемость (S2):** JSON-логи с `X-Request-ID`, Prometheus-метрики, Grafana-дашборд, Flower, SSE heartbeat, DLQ и circuit breaker. SLO и runbook — в [`docs/operations/runbook.md`](./docs/operations/runbook.md).
+- **Производительность (S3):** HNSW-индекс pgvector, пагинация, Redis-кэш эмбеддингов, пул БД/PgBouncer, стриминг конспекта. Нагрузочный сценарий — в [`docs/operations/load-test.md`](./docs/operations/load-test.md).
+- **Эксплуатация (S4):** backup/restore, мягкое удаление с retention, staging-стек, smoke-check после миграций, release-please. См. [`CONTRIBUTING.md`](./CONTRIBUTING.md) и [`docs/operations/backup-restore.md`](./docs/operations/backup-restore.md).
+- **Качество ответов (S5):** LLM-reranker, версионированные промпты, учёт токенов/стоимости, экспорт с цитатами, офлайн-оценка RAG в CI, i18n, предпросмотр страниц и PWA.
+- **Двуязычные документы (T6):** перевод по блокам с глоссарием и защитой чисел/дат, отдельная очередь, поиск по оригиналу и переводу, bilingual-просмотр страниц, экспорт перевода.
+- **Качество RAG (T7):** онлайн-метрики faithfulness/relevance, query rewriting и feature flags, сжатие контекста, готовые скрипты load/restore-учений.
+- **Безопасность (T8):** JWT в httpOnly cookie + CSRF, PII-redaction перед LLM, RBAC, Semgrep/ZAP в CI, SIEM-webhook и secrets-manager abstraction.
+- **Масштаб (T9):** S3/MinIO storage, Helm + HPA, мультитенантность, XLSX/PPTX/EML/аудио и инкрементальная индексация.
 - **Идемпотентность:** повторная загрузка того же файла (SHA-256) не пересчитывает OCR и эмбеддинги.
 
 ## Технологический стек
@@ -36,7 +44,7 @@
    - **Веб-интерфейс:** http://localhost
    - **Swagger API:** http://localhost:8000/docs
 
-Подробная документация — в директории [`docs/`](./docs/README.md). План улучшений по best practices (спринты, приоритеты, статусы) — в [`TODO.md`](./TODO.md).
+Подробная документация — в директории [`docs/`](./docs/README.md). Архив завершённых спринтов S0–S5 — в [`TODO.md`](./TODO.md); следующий горизонт (перевод документов, качество, безопасность, масштаб) — в [`ROADMAP.md`](./ROADMAP.md).
 
 ## Известные проблемы и что было исправлено
 
