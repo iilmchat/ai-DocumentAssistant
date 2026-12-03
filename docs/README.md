@@ -20,6 +20,8 @@
    - [Стейдж-прогон и учения](operations/stage-runbook.md)
    - [Масштабирование (T9)](operations/scaling.md)
    - [Живой smoke на Docker Desktop](operations/docker-desktop-smoke.md)
+   - [Отчёт по load-test (T7)](operations/load-report.md)
+   - [LLM-провайдер OpenCode + Ollama](operations/llm-provider.md)
    - [Backup и Restore](operations/backup-restore.md)
 5. **Безопасность (`/docs/security/`)**
    - [Управление ключами и доступом](security/security-overview.md)
