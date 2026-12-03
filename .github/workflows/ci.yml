@@ -13,7 +13,7 @@ jobs:
       run:
         working-directory: backend
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
@@ -24,19 +24,21 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements-dev.txt
       - name: Compile check
-        run: python -m compileall -q app tests alembic
+        run: python -m compileall -q app tests alembic scripts eval
       - name: Ruff (lint + format)
         run: |
-          ruff check app tests alembic
-          ruff format --check app tests alembic
+          ruff check app tests alembic scripts eval
+          ruff format --check app tests alembic scripts eval
       - name: Mypy
         run: mypy app
       - name: Alembic migration check
         run: |
           alembic history
           alembic upgrade head --sql > /dev/null
-      - name: Pytest (coverage >= 60%)
+      - name: Pytest (coverage >= 80%)
         run: python -m pytest -q
+      - name: RAG offline eval
+        run: python -m eval.rag_eval --offline
       - name: Dependency audit
         run: pip-audit -r requirements.txt
 
@@ -46,7 +48,7 @@ jobs:
       run:
         working-directory: frontend
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
@@ -68,15 +70,15 @@ jobs:
   security:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
       - name: Gitleaks (secrets scan)
-        uses: gitleaks/gitleaks-action@v2
+        uses: gitleaks/gitleaks-action@v3
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       - name: Trivy (filesystem scan)
-        uses: aquasecurity/trivy-action@0.28.0
+        uses: aquasecurity/trivy-action@0.36.0
         with:
           scan-type: fs
           scan-ref: .
