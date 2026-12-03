@@ -1,4 +1,4 @@
-FROM python:3.11-slim
+FROM python:3.15-slim
 
 WORKDIR /app
 
@@ -22,4 +22,4 @@ USER appuser
 
 EXPOSE 8000
 
-CMD ["sh", "-c", "alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port 8000"]
+CMD ["sh", "-c", "alembic upgrade head && PYTHONPATH=/app python scripts/smoke_check.py && uvicorn app.main:app --host 0.0.0.0 --port 8000"]

@@ -1,0 +1,50 @@
+groups:
+  - name: ai-document-assistant
+    rules:
+      - alert: High5xxRate
+        expr: sum(rate(http_requests_total{status=~"5.."}[5m])) > 0.05
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "5xx-ошибки API выше 5%"
+
+      - alert: DocumentsStuckProcessing
+        expr: documents_by_status{status="processing"} > 0
+        for: 1h
+        labels:
+          severity: warning
+        annotations:
+          summary: "Документ в статусе processing больше часа — проверьте воркер"
+
+      - alert: CeleryQueueGrowing
+        expr: celery_queue_length > 50
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Очередь Celery растёт — проверьте воркеры"
+
+      - alert: LLMCircuitOpen
+        expr: rate(llm_calls_total{status="circuit_open"}[5m]) > 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Circuit breaker LLM открыт — провайдер недоступен"
+
+      - alert: LowRagFaithfulness
+        expr: rate(rag_low_quality_total[15m]) > 0.1
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Более 10% ответов ниже порога качества — проверьте контекст и промпты"
+
+      - alert: HighLLMTokenBurn
+        expr: sum(rate(llm_tokens_total[1h])) > 500
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Расход токенов >500/ч — проверьте /auth/usage и бюджет"

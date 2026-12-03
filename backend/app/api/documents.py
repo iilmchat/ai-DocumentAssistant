@@ -1,26 +1,40 @@
 import asyncio
+import json
 import os
 import re
 import uuid
+from datetime import UTC, datetime
 
+import structlog.contextvars
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, UploadFile
 from fastapi.responses import Response, StreamingResponse
-from sqlalchemy import func
+from sqlalchemy import func, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
 
 from app.api.auth import get_current_user
+from app.core.cache import invalidate_translation_cache
 from app.core.config import settings
-from app.core.database import get_db
+from app.core.database import AsyncSessionLocal, get_db
 from app.core.errors import NotFoundError
-from app.models.models import Document, DocumentChunk, DocumentPage, SummaryVersion, User
+from app.core.language import validate_language
+from app.core.rbac import require_admin, require_editor
+from app.models.models import (
+    Document,
+    DocumentChunk,
+    DocumentPage,
+    Glossary,
+    SummaryVersion,
+    User,
+)
 from app.schemas.schemas import (
+    DocumentList,
     DocumentProgress,
     DocumentResponse,
     PageResponse,
     SummaryVersionResponse,
 )
-from app.services.ai_service import generate_document_summary
+from app.services.ai_service import generate_document_summary, stream_document_summary
 from app.services.audit import log_action
 from app.services.export import ExportData, render_docx, render_markdown, render_pdf
 from app.services.file_validation import (
@@ -30,7 +44,12 @@ from app.services.file_validation import (
     count_pdf_pages,
     validate_upload,
 )
-from app.worker import process_document_task, process_scanned_document_task, save_summary_version
+from app.worker import (
+    process_document_task,
+    process_scanned_document_task,
+    save_summary_version,
+    translate_document_task,
+)
 
 router = APIRouter(prefix="/api/v1/documents", tags=["Documents"])
 
@@ -52,7 +71,11 @@ async def _get_owned_document(
 ) -> Document:
     """Этап 4: документ виден только владельцу."""
     result = await db.execute(
-        select(Document).where(Document.id == document_id, Document.user_id == user_id)
+        select(Document).where(
+            Document.id == document_id,
+            Document.user_id == user_id,
+            Document.deleted_at.is_(None),
+        )
     )
     doc = result.scalars().first()
     if not doc:
@@ -60,7 +83,12 @@ async def _get_owned_document(
     return doc
 
 
-@router.post("/upload", response_model=DocumentResponse, status_code=201)
+@router.post(
+    "/upload",
+    response_model=DocumentResponse,
+    status_code=201,
+    dependencies=[Depends(require_editor)],
+)
 async def upload_document(
     request: Request,
     file: UploadFile = File(...),
@@ -121,7 +149,11 @@ async def upload_document(
 
         # Этап 4: идемпотентность — тот же файл уже есть, не жжём OCR и эмбеддинги
         existing = await db.execute(
-            select(Document).where(Document.sha256 == sha256, Document.user_id == user.id)
+            select(Document).where(
+                Document.sha256 == sha256,
+                Document.user_id == user.id,
+                Document.deleted_at.is_(None),
+            )
         )
         dup = existing.scalars().first()
         if dup:
@@ -171,25 +203,38 @@ async def upload_document(
         raise
 
     # Этап 4: маршрутизация по очередям — PDF со сканами и изображения уходят в ocr-очередь
+    # S2: передаём request_id в воркер, чтобы логи API и задачи связывались
+    request_id = structlog.contextvars.get_contextvars().get("request_id")
     if canonical_ext == ".pdf" or mime in IMAGE_MIMES:
-        process_scanned_document_task.delay(str(new_doc.id), file_path)
+        process_scanned_document_task.delay(str(new_doc.id), file_path, request_id)
     else:
-        process_document_task.delay(str(new_doc.id), file_path)
+        process_document_task.delay(str(new_doc.id), file_path, request_id)
 
     return new_doc
 
 
-@router.get("/", response_model=list[DocumentResponse])
+@router.get("/", response_model=DocumentList)
 async def list_documents(
+    limit: int = Query(20, ge=1, le=100),
+    offset: int = Query(0, ge=0),
+    status: str | None = Query(None),
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
+    """S3: пагинация и фильтр по статусу вместо отдачи всех документов сразу."""
+    filters = [Document.user_id == current_user.id, Document.deleted_at.is_(None)]
+    if status:
+        filters.append(Document.status == status)
+
+    total = await db.scalar(select(func.count()).select_from(Document).where(*filters))
     result = await db.execute(
         select(Document)
-        .where(Document.user_id == current_user.id)
+        .where(*filters)
         .order_by(Document.created_at.desc())
+        .limit(limit)
+        .offset(offset)
     )
-    return result.scalars().all()
+    return DocumentList(items=result.scalars().all(), total=total or 0, limit=limit, offset=offset)
 
 
 @router.get("/{document_id}/progress", response_model=DocumentProgress)
@@ -210,22 +255,33 @@ async def document_progress(
 
 @router.get("/{document_id}/progress/stream")
 async def document_progress_sse(
+    request: Request,
     document_id: uuid.UUID,
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    """Этап 4: SSE — живой прогресс без нагрузки поллингом."""
+    """Этап 4 / S2: SSE с heartbeat, таймаутом и обработкой отключения клиента."""
     await _get_owned_document(db, document_id, current_user.id)
     user_id = current_user.id
 
     async def gen():
+        import time
+
         from app.core.database import AsyncSessionLocal
 
         last = None
-        while True:
+        started = time.monotonic()
+        heartbeat_at = started + 15
+        while time.monotonic() - started < 1800:  # 30 мин максимум
+            if await request.is_disconnected():
+                return
             async with AsyncSessionLocal() as session:
                 res = await session.execute(
-                    select(Document).where(Document.id == document_id, Document.user_id == user_id)
+                    select(Document).where(
+                        Document.id == document_id,
+                        Document.user_id == user_id,
+                        Document.deleted_at.is_(None),
+                    )
                 )
                 doc = res.scalars().first()
             if not doc:
@@ -238,9 +294,18 @@ async def document_progress_sse(
             if doc.status in ("completed", "failed"):
                 yield "event: done\ndata: end\n\n"
                 return
+            if time.monotonic() >= heartbeat_at:
+                yield ": heartbeat\n\n"
+                heartbeat_at = time.monotonic() + 15
             await asyncio.sleep(1)
 
-    return StreamingResponse(gen(), media_type="text/event-stream")
+        yield 'event: error\ndata: "progress timeout"\n\n'
+
+    return StreamingResponse(
+        gen(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
 
 
 @router.get("/{document_id}/pages", response_model=list[PageResponse])
@@ -259,7 +324,165 @@ async def document_pages(
     return result.scalars().all()
 
 
-@router.delete("/{document_id}", status_code=204)
+# ---------------------------------------------------------------------------
+# T6: двуязычные документы
+# ---------------------------------------------------------------------------
+
+
+@router.post("/{document_id}/translate", status_code=202, dependencies=[Depends(require_editor)])
+async def translate_document_endpoint(
+    request: Request,
+    document_id: uuid.UUID,
+    target_language: str = Query("ru"),
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Запускает перевод документа в отдельной очереди."""
+    doc = await _get_owned_document(db, document_id, current_user.id)
+    target = validate_language(target_language)
+    if doc.status != "completed":
+        raise HTTPException(status_code=409, detail="Документ ещё не обработан")
+    if doc.language == target:
+        raise HTTPException(status_code=400, detail="Документ уже на целевом языке")
+
+    # помечаем статусы чанков как pending сразу, чтобы UI видел прогресс
+    await db.execute(
+        update(DocumentChunk)
+        .where(DocumentChunk.document_id == doc.id)
+        .values(translation_status="pending", translation_language=target)
+    )
+    await db.commit()
+    request_id = structlog.contextvars.get_contextvars().get("request_id")
+    translate_document_task.delay(str(doc.id), target, str(current_user.id), request_id)
+    return {"document_id": str(doc.id), "target_language": target, "status": "pending"}
+
+
+@router.get("/{document_id}/translation")
+async def get_translation_status(
+    document_id: uuid.UUID,
+    target_language: str | None = Query(None),
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Возвращает статус и статистику перевода."""
+    doc = await _get_owned_document(db, document_id, current_user.id)
+    total = await db.scalar(
+        select(func.count()).select_from(DocumentChunk).where(DocumentChunk.document_id == doc.id)
+    )
+    done = await db.scalar(
+        select(func.count())
+        .select_from(DocumentChunk)
+        .where(DocumentChunk.document_id == doc.id, DocumentChunk.translation_status == "done")
+    )
+    failed = await db.scalar(
+        select(func.count())
+        .select_from(DocumentChunk)
+        .where(DocumentChunk.document_id == doc.id, DocumentChunk.translation_status == "failed")
+    )
+    return {
+        "document_id": str(doc.id),
+        "source_language": doc.language,
+        "target_language": target_language or doc.translation_language,
+        "status": "completed" if (total and done == total) else ("failed" if failed else "pending"),
+        "total_chunks": total or 0,
+        "translated_chunks": done or 0,
+        "failed_chunks": failed or 0,
+    }
+
+
+@router.delete(
+    "/{document_id}/translation", status_code=204, dependencies=[Depends(require_editor)]
+)
+async def delete_translation(
+    document_id: uuid.UUID,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Удаляет перевод (оригинал не трогается)."""
+    doc = await _get_owned_document(db, document_id, current_user.id)
+    await db.execute(
+        update(DocumentChunk)
+        .where(DocumentChunk.document_id == doc.id)
+        .values(
+            content_translated=None,
+            embedding_translated=None,
+            translation_language=None,
+            translation_status="none",
+        )
+    )
+    await db.execute(
+        update(DocumentPage)
+        .where(DocumentPage.document_id == doc.id)
+        .values(text_translated=None, translation_language=None)
+    )
+    await db.commit()
+
+
+@router.get("/{document_id}/glossary")
+async def list_glossary(
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    rows = (
+        (await db.execute(select(Glossary).where(Glossary.user_id == current_user.id)))
+        .scalars()
+        .all()
+    )
+    return [
+        {
+            "id": str(row.id),
+            "source_term": row.source_term,
+            "target_term": row.target_term,
+            "source_language": row.source_language,
+            "target_language": row.target_language,
+        }
+        for row in rows
+    ]
+
+
+@router.post("/{document_id}/glossary", status_code=201, dependencies=[Depends(require_editor)])
+async def add_glossary_term(
+    document_id: uuid.UUID,
+    source_term: str = Query(...),
+    target_term: str = Query(...),
+    target_language: str = Query("ru"),
+    source_language: str | None = Query(None),
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    await _get_owned_document(db, document_id, current_user.id)
+    target = validate_language(target_language)
+    existing = (
+        (
+            await db.execute(
+                select(Glossary).where(
+                    Glossary.user_id == current_user.id,
+                    Glossary.source_term == source_term,
+                    Glossary.target_language == target,
+                )
+            )
+        )
+        .scalars()
+        .first()
+    )
+    if existing:
+        existing.target_term = target_term
+    else:
+        db.add(
+            Glossary(
+                user_id=current_user.id,
+                source_term=source_term,
+                target_term=target_term,
+                source_language=source_language,
+                target_language=target,
+            )
+        )
+    await db.commit()
+    await invalidate_translation_cache()
+    return {"source_term": source_term, "target_term": target_term, "target_language": target}
+
+
+@router.delete("/{document_id}", status_code=204, dependencies=[Depends(require_admin)])
 async def delete_document(
     request: Request,
     document_id: uuid.UUID,
@@ -267,8 +490,9 @@ async def delete_document(
     current_user: User = Depends(get_current_user),
 ):
     doc = await _get_owned_document(db, document_id, current_user.id)
-    if os.path.exists(doc.file_path):
-        os.remove(doc.file_path)
+    # S4: мягкое удаление — файл и запись физически исчезнут после grace-периода
+    doc.deleted_at = datetime.now(UTC)
+    doc.status = "deleted"
     await log_action(
         db,
         current_user.id,
@@ -277,7 +501,6 @@ async def delete_document(
         resource_id=str(doc.id),
         ip_address=_client_ip(request),
     )
-    await db.delete(doc)
     await db.commit()
 
 
@@ -290,6 +513,7 @@ async def delete_document(
 async def export_summary(
     document_id: uuid.UUID,
     format: str = Query("md", pattern="^(md|docx|pdf)$"),
+    translated: bool = Query(False, description="T6: экспортировать перевод вместо оригинала"),
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
@@ -297,7 +521,59 @@ async def export_summary(
     if not doc.summary:
         raise HTTPException(status_code=404, detail="Конспект ещё не сгенерирован.")
 
-    data = ExportData(title=doc.title, summary=doc.summary, created_at=doc.created_at)
+    # S5: приложим постраничные источники к экспорту
+    pages = (
+        (
+            await db.execute(
+                select(DocumentPage)
+                .where(DocumentPage.document_id == doc.id)
+                .order_by(DocumentPage.page_number)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    # T6: при экспорте перевода берём переведённый текст страниц и помечаем его
+    use_translation = translated and bool(doc.translation_language)
+    sources = [
+        {
+            "page": page.page_number,
+            "extraction_method": (
+                f"{page.extraction_method}+mt"
+                if use_translation and page.text_translated
+                else page.extraction_method
+            ),
+            "confidence": page.confidence,
+            "snippet": (
+                (page.text_translated or page.text)[:300] if use_translation else page.text[:300]
+            ),
+        }
+        for page in pages[:200]
+    ]
+    summary_text = doc.summary or ""
+    if use_translation:
+        translated_chunks = (
+            (
+                await db.execute(
+                    select(DocumentChunk.content_translated)
+                    .where(
+                        DocumentChunk.document_id == doc.id,
+                        DocumentChunk.content_translated.is_not(None),
+                    )
+                    .order_by(DocumentChunk.chunk_index)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        if translated_chunks:
+            summary_text = "\n\n".join(translated_chunks)
+    data = ExportData(
+        title=doc.title + (" [MT]" if use_translation else ""),
+        summary=summary_text,
+        created_at=doc.created_at,
+        sources=sources,
+    )
     media_types = {
         "md": "text/markdown; charset=utf-8",
         "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
@@ -341,7 +617,11 @@ async def _collect_document_text(db: AsyncSession, doc_id: uuid.UUID) -> str:
     return "\n\n".join(texts)
 
 
-@router.post("/{document_id}/summarize", response_model=SummaryVersionResponse)
+@router.post(
+    "/{document_id}/summarize",
+    response_model=SummaryVersionResponse,
+    dependencies=[Depends(require_editor)],
+)
 async def regenerate_summary(
     request: Request,
     document_id: uuid.UUID,
@@ -368,7 +648,60 @@ async def regenerate_summary(
     return version
 
 
-@router.post("/{document_id}/versions/{version_id}/restore", response_model=DocumentResponse)
+@router.post("/{document_id}/summarize/stream", dependencies=[Depends(require_editor)])
+async def regenerate_summary_stream(
+    request: Request,
+    document_id: uuid.UUID,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """S3-08: генерация конспекта с потоковой отдачей токенов (SSE)."""
+    doc = await _get_owned_document(db, document_id, current_user.id)
+    full_text = await _collect_document_text(db, doc.id)
+    if not full_text.strip():
+        raise HTTPException(status_code=400, detail="Нет текста для суммаризации.")
+    user_id = current_user.id
+    ip = _client_ip(request)
+
+    async def gen():
+        parts: list[str] = []
+        async for token in stream_document_summary(full_text):
+            parts.append(token)
+            yield "event: token\ndata: " + json.dumps({"delta": token}, ensure_ascii=False) + "\n\n"
+
+        summary = "".join(parts)
+        async with AsyncSessionLocal() as session:
+            doc_row = await session.get(Document, doc.id)
+            if doc_row:
+                doc_row.summary = summary
+                await save_summary_version(session, doc_row.id, summary)
+                await log_action(
+                    session,
+                    user_id,
+                    "summary.regenerate_stream",
+                    resource_type="document",
+                    resource_id=str(doc.id),
+                    ip_address=ip,
+                )
+                await session.commit()
+        yield (
+            "event: done\ndata: "
+            + json.dumps({"length": len(summary)}, ensure_ascii=False)
+            + "\n\n"
+        )
+
+    return StreamingResponse(
+        gen(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+@router.post(
+    "/{document_id}/versions/{version_id}/restore",
+    response_model=DocumentResponse,
+    dependencies=[Depends(require_editor)],
+)
 async def restore_summary_version(
     request: Request,
     document_id: uuid.UUID,
