@@ -18,14 +18,31 @@ from app.core.config import settings
 from app.core.database import Base
 
 
+class Organization(Base):
+    """T9: tenant — изоляция документов и квот между организациями."""
+
+    __tablename__ = "organizations"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    name = Column(String(255), nullable=False)
+    slug = Column(String(80), unique=True, nullable=True)
+    created_at = Column(TIMESTAMP(timezone=True), server_default=text("CURRENT_TIMESTAMP"))
+
+
 class User(Base):
-    """Этап 4 (заготовка): владелец документов. Пока используется демо-аккаунт."""
+    """Этап 4 / T9: владелец документов, участник организации."""
 
     __tablename__ = "users"
 
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     email = Column(String(255), unique=True, nullable=False)
     password_hash = Column(String(255), nullable=False)
+    # T8: RBAC — admin / editor / viewer
+    role = Column(String(32), nullable=False, default="editor", server_default="editor")
+    # T9: мультитенантность
+    org_id = Column(
+        UUID(as_uuid=True), ForeignKey("organizations.id", ondelete="SET NULL"), nullable=True
+    )
     created_at = Column(TIMESTAMP(timezone=True), server_default=text("CURRENT_TIMESTAMP"))
 
 
@@ -48,6 +65,11 @@ class Document(Base):
     processed_pages = Column(Integer, nullable=False, default=0)
     page_count_estimate = Column(Integer, nullable=True)
     created_at = Column(TIMESTAMP(timezone=True), server_default=text("CURRENT_TIMESTAMP"))
+    # S4: мягкое удаление — файл живёт grace-период, потом очищается retention-задачей
+    deleted_at = Column(TIMESTAMP(timezone=True), nullable=True)
+    # T6: язык оригинала и перевода
+    language = Column(String(8), nullable=True)
+    translation_language = Column(String(8), nullable=True)
 
 
 class DocumentPage(Base):
@@ -67,6 +89,9 @@ class DocumentPage(Base):
     confidence = Column(
         Integer, nullable=False, default=100
     )  # 0..100, храним целым для переносимости
+    # T6: постраничный перевод
+    text_translated = Column(Text, nullable=True)
+    translation_language = Column(String(8), nullable=True)
     __table_args__ = (
         UniqueConstraint("document_id", "page_number", name="uq_document_page"),
         Index("ix_document_pages_document", "document_id"),
@@ -82,6 +107,8 @@ class DocumentChunk(Base):
     )
     chunk_index = Column(Integer, nullable=False)
     content = Column(Text, nullable=False)
+    # T9: инкрементальная индексация — пересчитываем эмбеддинг только при изменении текста
+    content_hash = Column(String(64), nullable=True, index=True)
     embedding = Column(Vector(settings.EMBEDDING_DIM), nullable=False)
     # Этап 1: цитирование со ссылками на страницы в RAG-ответах
     page_numbers = Column(JSONB, nullable=True)  # [1, 2, ...]
@@ -89,7 +116,55 @@ class DocumentChunk(Base):
     extraction_method = Column(String(50), nullable=True)
     # Этап 5: полнотекстовый индекс под русскую конфигурацию Postgres
     search_vector = Column(TSVECTOR, nullable=True)
+    # T6: двуязычный поиск
+    content_translated = Column(Text, nullable=True)
+    embedding_translated = Column(Vector(settings.EMBEDDING_DIM), nullable=True)
+    translation_language = Column(String(8), nullable=True)
+    translation_status = Column(
+        String(20), nullable=False, default="none"
+    )  # none|pending|done|failed
     __table_args__ = (Index("ix_document_chunks_search", "search_vector", postgresql_using="gin"),)
+
+
+class Glossary(Base):
+    """T6: пользовательский глоссарий терминов перевода."""
+
+    __tablename__ = "glossaries"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    user_id = Column(UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+    source_term = Column(String(255), nullable=False)
+    target_term = Column(String(255), nullable=False)
+    source_language = Column(String(8), nullable=True)
+    target_language = Column(String(8), nullable=True)
+    created_at = Column(TIMESTAMP(timezone=True), server_default=text("CURRENT_TIMESTAMP"))
+    __table_args__ = (
+        UniqueConstraint("user_id", "source_term", "target_language", name="uq_glossary_term"),
+        Index("ix_glossaries_user", "user_id"),
+    )
+
+
+class TokenUsage(Base):
+    """S5: учёт токенов и стоимости LLM на запрос."""
+
+    __tablename__ = "token_usages"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    user_id = Column(UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+    document_id = Column(
+        UUID(as_uuid=True), ForeignKey("documents.id", ondelete="SET NULL"), nullable=True
+    )
+    operation = Column(String(32), nullable=False)
+    model = Column(String(128), nullable=False)
+    prompt_tokens = Column(Integer, nullable=False, default=0)
+    completion_tokens = Column(Integer, nullable=False, default=0)
+    total_tokens = Column(Integer, nullable=False, default=0)
+    cost_usd = Column(String(32), nullable=True)  # строка для переносимости
+    created_at = Column(TIMESTAMP(timezone=True), server_default=text("CURRENT_TIMESTAMP"))
+    __table_args__ = (
+        Index("ix_token_usages_user", "user_id"),
+        Index("ix_token_usages_created", "created_at"),
+    )
 
 
 class AuditLog(Base):

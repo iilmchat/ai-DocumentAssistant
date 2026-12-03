@@ -21,7 +21,8 @@
 ## 1. Документы (`/documents`)
 
 ### `GET /api/v1/documents/`
-Возвращает список всех загруженных документов, отсортированных по дате создания (новые сверху).
+Пагинированный список документов (новые сверху). Параметры: `limit` (1–100, по умолчанию 20),
+`offset`, `status`. Ответ: `{"items": [...], "total": N, "limit": 20, "offset": 0}`.
 - **Ответ `200 OK`:**
   ```json
   [
@@ -76,3 +77,26 @@
 
 ### `POST /api/v1/chat/stream`
 То же, что `/ask`, но ответ стримится через SSE: события `citations` (массив цитат), `token` (`{"delta": "..."}`), `done` / `error`.
+
+### `POST /api/v1/organizations` / `GET /api/v1/organizations/me`
+T9: создать организацию (tenant) и получить квоты/статистику своей организации.
+`POST /api/v1/organizations/{id}/members/{user_id}` — добавить участника (admin).
+
+### `POST /api/v1/documents/{id}/translate?target_language=ru`
+T6: запуск перевода (202). Документ переводится в отдельной очереди; оригинал не меняется.
+
+### `GET /api/v1/documents/{id}/translation` / `DELETE /api/v1/documents/{id}/translation`
+Статус и статистика перевода (`total_chunks`, `translated_chunks`) и удаление перевода.
+
+### `GET|POST /api/v1/documents/{id}/glossary`
+Список и добавление терминов перевода (`source_term`, `target_term`, `target_language`).
+
+### `GET /api/v1/documents/{id}/pages`
+Постраничный текст с методом извлечения и confidence (используется вкладкой «Страницы» и цитатами).
+
+### `GET /api/v1/auth/usage`
+Сводка токенов и оценочной стоимости LLM за текущего пользователя (`requests`, `total_tokens`, `estimated_cost_usd`, `over_budget`, `last`).
+
+### `POST /api/v1/documents/{id}/summarize/stream`
+S3: стриминг генерации конспекта. События `token` (`{"delta": "..."}`) и `done`. После завершения
+сохраняется новая версия конспекта.

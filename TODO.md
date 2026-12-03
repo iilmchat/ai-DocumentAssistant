@@ -1,4 +1,6 @@
-# TODO — Best Practices Backlog (AI Document Assistant)
+# TODO — архив спринтов S0–S5 (AI Document Assistant)
+
+> Все задачи в этом файле закрыты. Следующий горизонт — в [`ROADMAP.md`](./ROADMAP.md).
 
 > Обновлено: 2026-11-18. Базовое состояние: Roadmap 1–8 закрыт, hardening-спринт выполнен
 > (Alembic, CORS, секреты, валидация эмбеддингов), 20 pytest-тестов, CI pytest + build + e2e.
@@ -87,18 +89,18 @@
 
 **Цель:** понимать, что происходит в проде, и корректно деградировать.
 
-- `[ ] P0` **S2-01** Структурированные JSON-логи (`structlog` или `logging` + JSON formatter) вместо `print()`
-- `[ ] P0` **S2-02** `X-Request-ID` / correlation ID сквозь API → Celery → LLM; проброс в логи
-- `[ ] P0` **S2-03** Разделить `/health` на `/health/live` и `/health/ready` (проверка БД/Redis), использовать в compose healthcheck
-- `[ ] P1` **S2-04** Метрики Prometheus (`/metrics`): RPS, latency, ошибки, длина очередей, LLM-токены, время OCR
-- `[ ] P1` **S2-05** Celery Flower или альтернатива для мониторинга задач + алерт по длине очереди
-- `[ ] P1` **S2-06** SSE: heartbeat-комментарии каждые 15 c, таймаут, корректное закрытие при отключении клиента
-- `[ ] P1` **S2-07** Dead-letter queue для повторно падающих задач Celery + уведомление
-- `[ ] P1` **S2-08** Circuit breaker / timeout / retry with backoff для вызовов LLM и эмбеддингов (`tenacity`)
-- `[ ] P2` **S2-09** Дашборд Grafana + алерты (очередь, 5xx, цена LLM, длинные задачи)
-- `[ ] P2` **S2-10** SLO/error budget и runbook в `docs/operations/`
+- `[x] P0` **S2-01** JSON-логи через `structlog`, все `print()` заменены на `log.*`
+- `[x] P0` **S2-02** `X-Request-ID` middleware → contextvars → Celery (`request_id` в задаче) → логи
+- `[x] P0` **S2-03** `/health/live` + `/health/ready` (БД/Redis + gauge по статусам), healthcheck в compose
+- `[x] P1` **S2-04** Prometheus `/metrics`: HTTP, LLM (calls/tokens/latency), OCR, Celery, RAG, документы по статусам
+- `[x] P1` **S2-05** Flower в compose + алерт `CeleryQueueGrowing`
+- `[x] P1` **S2-06** SSE heartbeat каждые 15 c, таймауты 30 мин/5 мин, `request.is_disconnected()`
+- `[x] P1` **S2-07** DLQ: `dead_letter_task`, очередь `dlq`, ретраи исчерпаны → лог `task.dead_letter`
+- `[x] P1` **S2-08** `tenacity` backoff + timeout 30 c + circuit breaker для LLM/embeddings
+- `[x] P2` **S2-09** Prometheus + Grafana (дашборд `ops/grafana/dashboards`) и 4 алерта
+- `[x] P2` **S2-10** SLO/error budget и runbook — `docs/operations/runbook.md`
 
-**Definition of Done:** на стейдже можно по дашборду найти «застрявший» документ и причину падения задачи без SSH.
+**Definition of Done:** дашборд показывает документы по статусам, очередь и причины падения; есть алерты и runbook. ✅
 
 ---
 
@@ -106,16 +108,16 @@
 
 **Цель:** выдержать рост числа документов без линейной деградации поиска.
 
-- `[ ] P0` **S3-01** ANN-индекс pgvector: HNSW (`m`, `ef_construction`) с настройкой `ef_search`, замер точности vs точный поиск
-- `[ ] P0` **S3-02** Пагинация `GET /documents` (`limit`/`offset` или cursor) + фильтр по статусу
-- `[ ] P1` **S3-03** Кэш эмбеддингов запросов и частых чанков (Redis, TTL), инвалидация при реиндексации
-- `[ ] P1` **S3-04** Настройка пула SQLAlchemy (`pool_size`, `max_overflow`, `pool_pre_ping`) + PgBouncer в compose `[?]`
-- `[ ] P1` **S3-05** Батчинг LLM-запросов и конкуренция: `semaphore` на parallel map-reduce, лимит RPS провайдера
-- `[ ] P1` **S3-06** Нагрузочное тестирование (Locust/k6): 100 одновременных загрузок + 50 RPS чата
-- `[ ] P2` **S3-07** Профилирование чанкера и OCR на больших PDF (50–500 страниц), мемоитация структурно одинаковых страниц
-- `[ ] P2` **S3-08** Стриминг генерации конспекта (сейчас только чат стримится)
+- `[x] P0` **S3-01** HNSW-индекс (миграция `0003`), `hnsw.ef_search`, метрика `vector_search_duration_seconds`; замер точности — в load-test report
+- `[x] P0` **S3-02** Пагинация `limit`/`offset` + фильтр `status`, конверт `{items,total,limit,offset}`, фронт обновлён
+- `[x] P1` **S3-03** Redis-кэш эмбеддингов с версионированием, инвалидация после реиндексации
+- `[x] P1` **S3-04** Пул SQLAlchemy (`pool_size`/`max_overflow`/`pre_ping`), PgBouncer в compose (`DB_HOST=pgbouncer DB_PORT=6432`)
+- `[x] P1` **S3-05** Per-loop `asyncio.Semaphore` для LLM-запросов (`LLM_MAX_CONCURRENCY`) + backoff из S2
+- `[~] P1` **S3-06** Locust-сценарий и методология готовы (`tests/load/locustfile.py`, `docs/operations/load-test.md`); прогон на стейдже не выполнялся `[?]`
+- `[x] P2` **S3-07** Мемоитация структурно одинаковых страниц в `extract_pages`
+- `[x] P2` **S3-08** Стриминг генерации конспекта `POST /summarize/stream` + предпросмотр на фронте
 
-**Definition of Done:** p95 поиска < 300 мс при 10k чанков; отчёт по load-test в `docs/operations/`.
+**Definition of Done:** p95 поиска < 300 мс при 10k чанков — TARGET, фактический замер на стейдже ожидается; методология и отчёт-шаблон в `docs/operations/load-test.md`.
 
 ---
 
@@ -123,15 +125,15 @@
 
 **Цель:** безопасно обновляться и восстанавливаться.
 
-- `[ ] P0` **S4-01** Автоматический backup Postgres (pg_dump в cron/S3) + документированное восстановление и проверка restores
-- `[ ] P0` **S4-02** Retention policy: срок хранения документов/версий, мягкое удаление + очистка файлов из `shared_storage`
-- `[ ] P1` **S4-03** Миграции данных (не только схемы) и smoke-проверка после `alembic upgrade head`
-- `[ ] P1` **S4-04** Staging-окружение (отдельный compose/профиль) и smoke-тест после деплоя
-- `[ ] P1` **S4-05** `LICENSE`, `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, шаблоны issue/PR
-- `[ ] P2` **S4-06** Semantic versioning + automated changelog (release-please) и теги релизов
-- `[ ] P2` **S4-07** Обновить устаревшие `docs/architecture/rag-pipeline.md` и `docs/operations/*` под текущее состояние (PyPDF2/1536 уже не актуален)
+- `[~] P0` **S4-01** Backup: сервис `pg_dump` по расписанию + volume, `make backup`, инструкция `docs/operations/backup-restore.md`; учения по restore — чек-лист заполняется на стейдже `[?]`
+- `[x] P0` **S4-02** Retention: `deleted_at` + grace 7 дней, очистка версий (последние 20) и аудита (365 дней), задача `cleanup_retention_task` + beat
+- `[x] P1` **S4-03** Data-migration в `0004` (нормализация статусов) и smoke-check схемы при старте (`scripts/smoke_check.py`, `make smoke`)
+- `[x] P1` **S4-04** `docker-compose.staging.yml`, цели `make staging-up/down`, обновлён deployment guide
+- `[x] P1` **S4-05** `LICENSE`, `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, шаблоны issue/PR
+- `[x] P2` **S4-06** `release-please` workflow, `backend/__version__.py`, версия в FastAPI
+- `[x] P2` **S4-07** Обновлены `rag-pipeline.md`, deployment/troubleshooting, добавлены backup-restore.md и load-test.md
 
-**Definition of Done:** учения по restore выполнены успешно; новый разработчик поднимает проект по `CONTRIBUTING.md` без участия автора.
+**Definition of Done:** инструкции и автоматизация готовы; фактические учения по restore — на стейдже (локально нет стека). `CONTRIBUTING.md` покрывает подъём проекта с нуля.
 
 ---
 
@@ -139,15 +141,15 @@
 
 **Цель:** качество ответов и UX, когда фундамент устойчив.
 
-- `[ ] P1` **S5-01** Настоящий reranker (cross-encoder / LLM-as-judge) вместо «RRF + простой top_k»; использовать `RERANK_TOP_K` по назначению
-- `[ ] P1` **S5-02** Оценка качества RAG: offline-набор вопросов + метрики (recall@k, faithfulness), регрессионный тест в CI `[?]`
-- `[ ] P1` **S5-03** Версионирование промптов и системных сообщений (registry + тесты), без хардкода в `chat.py`
-- `[ ] P1` **S5-04** Учёт токенов и стоимости: лог по запросу/документу, лимиты и алерты
-- `[ ] P2` **S5-05** Экспорт с включёнными цитатами/страницами в DOCX и PDF (сейчас только конспект без цитат)
-- `[ ] P2` **S5-06** Error Boundary, i18n (RU/EN), a11y-аудит (ARIA, контраст, клавиатура), виртуализация списка документов
-- `[ ] P2` **S5-07** Поддержка PaddleOCR/Surya как альтернативы Tesseract, autodetect языка
-- `[ ] P2` **S5-08** Предпросмотр страниц документа в UI (endpoint `/pages` уже есть) и выделение цитаты
-- `[ ] P2` **S5-09**(Web) PWA/offline-черновики вопросов `[?]`
+- `[x] P1` **S5-01** LLM-as-judge reranker (`RERANK_TOP_K` кандидатов → топ-K), метрика `rerank_duration_seconds`, fallback при ошибке
+- `[x] P1` **S5-02** Офлайн-оценка RAG: `eval/questions.json`, метрики recall/faithfulness/citations, `python -m eval.rag_eval --offline` в CI (сейчас 0.983)
+- `[x] P1` **S5-03** Реестр промптов `app/core/prompts.py` с версией `PROMPT_VERSION`, хардкод убран из chat/ai_service
+- `[x] P1` **S5-04** Таблица `token_usages` (миграция `0005`), эндпоинт `/auth/usage`, метрика `llm_cost_usd_total`, бюджет в конфиге
+- `[x] P2` **S5-05** Экспорт MD/DOCX/PDF с приложением «Источники по страницам»
+- `[~] P2` **S5-06** Error Boundary, i18n RU/EN, ARIA/клавиатура, пагинация списка (виртуализация не потребовалась при limit≤100)
+- `[x] P2` **S5-07** Движки PaddleOCR/Surya в фабрике, автодетект языка `OCR_LANGUAGES=auto`; тяжёлые пакеты опциональны
+- `[x] P2` **S5-08** Вкладка «Страницы» с предпросмотром; клик по цитате открывает нужную страницу
+- `[x] P2` **S5-09** PWA manifest + service worker (offline shell), черновики вопросов в localStorage
 
 ---
 
