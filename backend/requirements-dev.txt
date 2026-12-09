@@ -6,6 +6,6 @@ mypy==2.4.1
 pre-commit==4.7.0
 pip-audit==2.10.1
 locust==2.47.0
-hypothesis==6.170.15
+hypothesis==6.170.29
 schemathesis==4.33.4
 mutmut==2.5.1
